@@ -1,9 +1,49 @@
 import { createClient } from '@supabase/supabase-js';
 import { NextResponse } from 'next/server';
 import { messaging } from '../../../lib/firebase-admin';
+import { purgeVisitPlansEdgeCache } from '../../../lib/visit-plans-edge-cache';
 
 const supabaseUrl = process.env.SUPABASE_URL!;
 const supabaseServiceKey = process.env.SUPABASE_SERVICE_ROLE_KEY!;
+const MAX_RANGE_DAYS = 62;
+
+async function purgeAfterVisitPlanChange() {
+  try {
+    await purgeVisitPlansEdgeCache();
+  } catch (error) {
+    // The write succeeded. Keep availability high; the 60-second edge TTL is the fallback.
+    console.error('[VisitPlans] Failed to purge edge cache:', error);
+  }
+}
+
+function readDateRange(searchParams: URLSearchParams) {
+  const start = searchParams.get('start_date');
+  const end = searchParams.get('end_date');
+  // Older mobile releases do not send a date range. Preserve their existing
+  // 12-week board until they update: 4 weeks back through 8 weeks forward.
+  if (!start && !end) {
+    const now = new Date();
+    const monday = new Date(now);
+    monday.setDate(now.getDate() - ((now.getDay() + 6) % 7));
+    monday.setHours(0, 0, 0, 0);
+    const startDate = new Date(monday);
+    startDate.setDate(startDate.getDate() - 28);
+    const endDate = new Date(monday);
+    endDate.setDate(endDate.getDate() + 55);
+    endDate.setHours(23, 59, 59, 999);
+    return { startDate, endDate, legacy: true } as const;
+  }
+  if (!start || !end || !/^\d{4}-\d{2}-\d{2}$/.test(start) || !/^\d{4}-\d{2}-\d{2}$/.test(end)) {
+    return { error: 'ต้องระบุ start_date และ end_date ในรูปแบบ YYYY-MM-DD' } as const;
+  }
+  const startDate = new Date(`${start}T00:00:00.000Z`);
+  const endDate = new Date(`${end}T23:59:59.999Z`);
+  const days = (endDate.getTime() - startDate.getTime()) / 86400000 + 1;
+  if (!Number.isFinite(days) || days < 1 || days > MAX_RANGE_DAYS) {
+    return { error: `ช่วงวันที่ต้องอยู่ระหว่าง 1 ถึง ${MAX_RANGE_DAYS} วัน` } as const;
+  }
+  return { startDate, endDate, legacy: false } as const;
+}
 
 function visitPlanErrorResponse(err: any) {
   const rawMessage = String(err?.message || err || 'Internal Server Error');
@@ -52,6 +92,8 @@ export async function GET(request: Request) {
 
     const { searchParams } = new URL(request.url);
     const assignedTo = searchParams.get('assigned_to');
+    const range = readDateRange(searchParams);
+    if ('error' in range) return NextResponse.json({ error: range.error }, { status: 400 });
 
     const { data: requesterProfile } = await supabase
       .from('profiles')
@@ -61,24 +103,7 @@ export async function GET(request: Request) {
 
     const isAdmin = requesterProfile?.role === 'admin';
 
-    // Get range: 4 weeks ago to 8 weeks in future
-    const now = new Date();
-    const day = now.getDay();
-    const diffToMonday = now.getDate() - day + (day === 0 ? -6 : 1);
-    
-    const startOfWeek = new Date(now.setDate(diffToMonday));
-    startOfWeek.setHours(0, 0, 0, 0);
-    
-    const startDate = new Date(startOfWeek);
-    startDate.setDate(startDate.getDate() - (4 * 7)); // 4 weeks ago
-    
-    const endDate = new Date(startOfWeek);
-    endDate.setDate(endDate.getDate() + (8 * 7) - 1); // 8 weeks future
-    endDate.setHours(23, 59, 59, 999);
-
-    let query = supabase
-      .from('visit_plans')
-      .select(`
+    const select = `
         id, 
         planned_date, 
         start_time,
@@ -95,24 +120,19 @@ export async function GET(request: Request) {
         projects (id, project_name),
         project_types (id, name),
         product_categories (id, name),
-        profiles (id, full_name, avatar_url)
-      `);
-
-    if (isAdmin) {
-      if (assignedTo && assignedTo !== 'all') {
-        query = query.eq('user_id', assignedTo);
-      }
-    } else {
-      query = query.eq('user_id', user.id);
+        profiles (id, full_name, avatar_url)`;
+    const visitPlans: any[] = [];
+    const pageSize = 1000;
+    for (let from = 0; ; from += pageSize) {
+      let query = supabase.from('visit_plans').select(select).eq('is_deleted', false)
+        .gte('planned_date', range.startDate.toISOString()).lte('planned_date', range.endDate.toISOString())
+        .order('planned_date', { ascending: true }).order('id', { ascending: true }).range(from, from + pageSize - 1);
+      query = isAdmin && assignedTo && assignedTo !== 'all' ? query.eq('user_id', assignedTo) : (!isAdmin ? query.eq('user_id', user.id) : query);
+      const { data, error } = await query;
+      if (error) throw error;
+      visitPlans.push(...(data || []));
+      if (!data || data.length < pageSize) break;
     }
-
-    const { data: visitPlans, error } = await query
-      .eq('is_deleted', false)
-      .gte('planned_date', startDate.toISOString())
-      .lte('planned_date', endDate.toISOString())
-      .order('planned_date', { ascending: true });
-
-    if (error) throw error;
 
     const includeCancelled = searchParams.get('include_cancelled') === 'true';
     const includeAutoDropped = searchParams.get('include_auto_dropped') === 'true';
@@ -153,7 +173,18 @@ export async function GET(request: Request) {
       };
     });
 
-    return NextResponse.json({ visit_plans: normalizedPlans });
+    return NextResponse.json(
+      { visit_plans: normalizedPlans },
+      {
+        headers: {
+          // Browsers and the Flutter client never retain private plan data.
+          // Cloudflare Worker is the sole cache layer for this endpoint.
+          'Cache-Control': 'no-store',
+          'Cloudflare-CDN-Cache-Control': 'no-store',
+          'X-Visit-Plans-Range': range.legacy ? 'legacy-default' : 'requested',
+        },
+      }
+    );
   } catch (err: any) {
     console.error('[VisitPlans][GET] Error:', err);
     return visitPlanErrorResponse(err);
@@ -296,6 +327,7 @@ export async function POST(request: Request) {
       }
     }
 
+    await purgeAfterVisitPlanChange();
     return NextResponse.json(data);
   } catch (err: any) {
     console.error('[VisitPlans][POST] Error:', err);
@@ -372,6 +404,7 @@ export async function PATCH(request: Request) {
       throw error;
     }
 
+    await purgeAfterVisitPlanChange();
     return NextResponse.json(data);
   } catch (err: any) {
     console.error('[VisitPlans][PATCH] Error:', err);
@@ -419,6 +452,7 @@ export async function DELETE(request: Request) {
     const { error } = await query;
 
     if (error) throw error;
+    await purgeAfterVisitPlanChange();
     return NextResponse.json({ success: true });
   } catch (err: any) {
     return NextResponse.json({ error: err.message }, { status: 500 });

@@ -16,6 +16,7 @@ export const CACHE_TAGS = {
   COMPANIES: 'wallcraft-companies',
   PROJECTS: 'wallcraft-projects',
   POOL_PROJECTS: 'wallcraft-pool-projects',
+  VISIT_PLANS: 'wallcraft-visit-plans',
 } as const;
 
 export const CLOUDFLARE_PUBLIC_API_HEADERS: Record<string, string> = {
@@ -880,6 +881,130 @@ export async function getCachedPoolProjects(params: PoolProjectsCacheParams) {
     {
       revalidate: ONE_YEAR_SECONDS,
       tags: [CACHE_TAGS.POOL_PROJECTS],
+    }
+  );
+
+  return cachedFn();
+}
+
+export interface VisitPlansBoardCacheParams {
+  userId: string;
+  isAdmin: boolean;
+  assignedTo: string;
+  startDateIso: string;
+  endDateIso: string;
+  includeCancelled: boolean;
+  includeAutoDropped: boolean;
+}
+
+export async function getCachedVisitPlansBoard(params: VisitPlansBoardCacheParams) {
+  // Include Bangkok date so the 20-day auto-drop rule stays accurate across midnight.
+  const bangkokToday = new Date(Date.now() + 7 * 3600 * 1000).toISOString().slice(0, 10);
+  const targetUserKey = params.isAdmin
+    ? (params.assignedTo && params.assignedTo !== 'all' ? `u:${params.assignedTo}` : 'all')
+    : `u:${params.userId}`;
+
+  const keyParts = [
+    'mobile-api-visit-plans-board-v1',
+    `who:${targetUserKey}`,
+    `from:${params.startDateIso}`,
+    `to:${params.endDateIso}`,
+    `cancel:${params.includeCancelled ? '1' : '0'}`,
+    `drop:${params.includeAutoDropped ? '1' : '0'}`,
+    `day:${bangkokToday}`,
+  ];
+
+  const cachedFn = unstable_cache(
+    async () => {
+      const client = getServiceSupabase();
+      if (!client) throw new Error('Missing Supabase config');
+
+      const PAGE_SIZE = 1000;
+      const allRows: any[] = [];
+      let from = 0;
+
+      while (true) {
+        let query = client
+          .from('visit_plans')
+          .select(`
+            id,
+            planned_date,
+            start_time,
+            end_time,
+            project_concept,
+            status,
+            is_deleted,
+            user_id,
+            company_id,
+            project_id,
+            project_type_id,
+            product_category_id,
+            companies (id, name, customer_type_id),
+            projects (id, project_name),
+            project_types (id, name),
+            product_categories (id, name),
+            profiles (id, full_name, avatar_url)
+          `);
+
+        if (params.isAdmin) {
+          if (params.assignedTo && params.assignedTo !== 'all') {
+            query = query.eq('user_id', params.assignedTo);
+          }
+        } else {
+          query = query.eq('user_id', params.userId);
+        }
+
+        const { data: batch, error } = await query
+          .eq('is_deleted', false)
+          .gte('planned_date', params.startDateIso)
+          .lte('planned_date', params.endDateIso)
+          .order('planned_date', { ascending: true })
+          .order('id', { ascending: true })
+          .range(from, from + PAGE_SIZE - 1);
+
+        if (error) throw error;
+        if (!batch || batch.length === 0) break;
+
+        allRows.push(...batch);
+        if (batch.length < PAGE_SIZE) break;
+        from += PAGE_SIZE;
+      }
+
+      const AUTO_DROP_DAYS = 20;
+      const autoDropCutoff = new Date();
+      autoDropCutoff.setDate(autoDropCutoff.getDate() - AUTO_DROP_DAYS);
+      const autoDropCutoffStr = autoDropCutoff.toISOString().split('T')[0];
+
+      const filteredPlans = allRows.filter((plan: any) => {
+        if (!params.includeCancelled && plan.status === 'cancelled') {
+          return false;
+        }
+        if (!params.includeAutoDropped && plan.status === 'pending' && plan.planned_date) {
+          const pDateStr = String(plan.planned_date).split('T')[0];
+          if (pDateStr < autoDropCutoffStr) {
+            return false;
+          }
+        }
+        return true;
+      });
+
+      return filteredPlans.map((plan: any) => {
+        const profile = Array.isArray(plan.profiles) ? plan.profiles[0] : plan.profiles;
+        const assignedName = typeof profile?.full_name === 'string'
+          ? profile.full_name.trim()
+          : null;
+
+        return {
+          ...plan,
+          assigned_name: assignedName,
+        };
+      });
+    },
+    keyParts,
+    {
+      // Event-driven invalidation via CACHE_TAGS.VISIT_PLANS + 5-min safety net TTL
+      revalidate: 300,
+      tags: [CACHE_TAGS.VISIT_PLANS],
     }
   );
 

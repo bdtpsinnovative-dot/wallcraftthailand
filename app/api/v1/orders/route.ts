@@ -5,6 +5,7 @@ import { revalidateTag } from 'next/cache';
 import * as admin from 'firebase-admin';
 import { S3Client, PutObjectCommand } from '@aws-sdk/client-s3';
 import { CACHE_TAGS, getCachedNewRecordBootstrap } from '@/app/lib/public-cache';
+import { purgeVisitPlansEdgeCache } from '@/app/lib/visit-plans-edge-cache';
 
 // ==================================================
 // ☁️ Cloudflare R2 Client Initialization
@@ -370,6 +371,11 @@ export async function POST(request: Request) {
             .from('visit_plans')
             .update({ status: 'completed' })
             .in('id', planIds);
+          try {
+            await purgeVisitPlansEdgeCache();
+          } catch (purgeError) {
+            console.error('[VisitPlan] Edge cache purge failed:', purgeError);
+          }
           console.log(`[VisitPlan] Marked visit plans ${planIds.join(', ')} as completed for company ${company_id}`);
         }
       } catch (vpErr) {
