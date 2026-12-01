@@ -14,22 +14,26 @@ export async function POST(request: Request) {
 
     if (!name) return NextResponse.json({ error: 'กรุณาระบุชื่อบริษัท' }, { status: 400 });
 
+    const cleanName = String(name).replace(/\s+/g, ' ').trim();
+    if (!cleanName) return NextResponse.json({ error: 'กรุณาระบุชื่อบริษัท' }, { status: 400 });
+
     // 🌟 แปลงค่าว่างให้เป็น null เพื่อให้ Database ยอมรับ
     if (customer_type_id === '' || customer_type_id === 'null') customer_type_id = null;
 
+    const safeLookup = cleanName.replace(/[,()]/g, ' ').trim();
     const { data: existingCompany } = await supabase
       .from('companies')
-      .select('*')
-      .eq('name', name)
-      .eq(customer_type_id ? 'customer_type_id' : 'name', customer_type_id || name)
+      .select('id, name, name_th, customer_type_id')
+      .or(`name.ilike.${safeLookup},name_th.ilike.${safeLookup}`)
+      .limit(1)
       .maybeSingle();
 
     if (existingCompany) return NextResponse.json(existingCompany);
 
     const { data, error } = await supabase
       .from('companies')
-      .insert({ name: name, customer_type_id: customer_type_id })
-      .select()
+      .insert({ name: cleanName, customer_type_id: customer_type_id })
+      .select('id, name, name_th, customer_type_id')
       .single();
 
     if (error) throw error;

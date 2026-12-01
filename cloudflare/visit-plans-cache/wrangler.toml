@@ -1,6 +1,0 @@
-name = "wallcraft-visit-plans-edge-cache"
-main = "src/index.ts"
-compatibility_date = "2026-12-01"
-
-# Attach this Worker only to /api/v1/visit-plans* on the production zone.
-# Configure ORIGIN_BASE_URL and EDGE_CACHE_PURGE_SECRET as Worker secrets.

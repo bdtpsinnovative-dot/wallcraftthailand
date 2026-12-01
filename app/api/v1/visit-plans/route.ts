@@ -1,19 +1,15 @@
 import { createClient } from '@supabase/supabase-js';
 import { NextResponse } from 'next/server';
 import { messaging } from '../../../lib/firebase-admin';
-import { purgeVisitPlansEdgeCache } from '../../../lib/visit-plans-edge-cache';
+import { revalidateTag } from 'next/cache';
+import { CACHE_TAGS, getCachedVisitPlansBoard } from '@/app/lib/public-cache';
 
 const supabaseUrl = process.env.SUPABASE_URL!;
 const supabaseServiceKey = process.env.SUPABASE_SERVICE_ROLE_KEY!;
 const MAX_RANGE_DAYS = 62;
 
-async function purgeAfterVisitPlanChange() {
-  try {
-    await purgeVisitPlansEdgeCache();
-  } catch (error) {
-    // The write succeeded. Keep availability high; the 60-second edge TTL is the fallback.
-    console.error('[VisitPlans] Failed to purge edge cache:', error);
-  }
+function invalidateVisitPlansCache() {
+  revalidateTag(CACHE_TAGS.VISIT_PLANS, { expire: 0 });
 }
 
 function readDateRange(searchParams: URLSearchParams) {
@@ -102,84 +98,24 @@ export async function GET(request: Request) {
       .single();
 
     const isAdmin = requesterProfile?.role === 'admin';
-
-    const select = `
-        id, 
-        planned_date, 
-        start_time,
-        end_time,
-        project_concept, 
-        status, 
-        is_deleted,
-        user_id, 
-        company_id, 
-        project_id, 
-        project_type_id, 
-        product_category_id,
-        companies (id, name, customer_type_id),
-        projects (id, project_name),
-        project_types (id, name),
-        product_categories (id, name),
-        profiles (id, full_name, avatar_url)`;
-    const visitPlans: any[] = [];
-    const pageSize = 1000;
-    for (let from = 0; ; from += pageSize) {
-      let query = supabase.from('visit_plans').select(select).eq('is_deleted', false)
-        .gte('planned_date', range.startDate.toISOString()).lte('planned_date', range.endDate.toISOString())
-        .order('planned_date', { ascending: true }).order('id', { ascending: true }).range(from, from + pageSize - 1);
-      query = isAdmin && assignedTo && assignedTo !== 'all' ? query.eq('user_id', assignedTo) : (!isAdmin ? query.eq('user_id', user.id) : query);
-      const { data, error } = await query;
-      if (error) throw error;
-      visitPlans.push(...(data || []));
-      if (!data || data.length < pageSize) break;
-    }
-
     const includeCancelled = searchParams.get('include_cancelled') === 'true';
     const includeAutoDropped = searchParams.get('include_auto_dropped') === 'true';
 
-    // 🤖 กฎคำนวณออโต้ 20 วัน: แพลนที่เลยกำหนดเกิน 20 วัน และยังคงสถานะ pending (ไม่มีการเช็คอิน)
-    // ถือว่าเซลล์ปล่อยงานไปแล้ว -> ระบบจะซ่อนจากแอปมือถืออัตโนมัติ เพื่อไม่ให้รกหน้าจอเซลล์
-    const AUTO_DROP_DAYS = 20;
-    const autoDropCutoff = new Date();
-    autoDropCutoff.setDate(autoDropCutoff.getDate() - AUTO_DROP_DAYS);
-    const autoDropCutoffStr = autoDropCutoff.toISOString().split('T')[0];
-
-    const filteredPlans = (visitPlans || []).filter((plan: any) => {
-      // 1. ถ้าถูกตั้งเป็น cancelled (ซ่อน) -> ซ่อนจากแอป
-      if (!includeCancelled && plan.status === 'cancelled') {
-        return false;
-      }
-      // 2. ถ้าเป็น pending และเลยกำหนดเกิน 20 วัน -> ซ่อนจากแอปอัตโนมัติ
-      if (!includeAutoDropped && plan.status === 'pending' && plan.planned_date) {
-        const pDateStr = String(plan.planned_date).split('T')[0];
-        if (pDateStr < autoDropCutoffStr) {
-          return false;
-        }
-      }
-      return true;
-    });
-
-    const normalizedPlans = filteredPlans.map((plan: any) => {
-      const profile = Array.isArray(plan.profiles)
-        ? plan.profiles[0]
-        : plan.profiles;
-      const assignedName = typeof profile?.full_name === 'string'
-        ? profile.full_name.trim()
-        : null;
-
-      return {
-        ...plan,
-        assigned_name: assignedName,
-      };
+    const normalizedPlans = await getCachedVisitPlansBoard({
+      userId: user.id,
+      isAdmin,
+      assignedTo: assignedTo || 'all',
+      startDateIso: range.startDate.toISOString(),
+      endDateIso: range.endDate.toISOString(),
+      includeCancelled,
+      includeAutoDropped,
     });
 
     return NextResponse.json(
       { visit_plans: normalizedPlans },
       {
         headers: {
-          // Browsers and the Flutter client never retain private plan data.
-          // Cloudflare Worker is the sole cache layer for this endpoint.
-          'Cache-Control': 'no-store',
+          'Cache-Control': 'private, no-store',
           'Cloudflare-CDN-Cache-Control': 'no-store',
           'X-Visit-Plans-Range': range.legacy ? 'legacy-default' : 'requested',
         },
@@ -327,7 +263,7 @@ export async function POST(request: Request) {
       }
     }
 
-    await purgeAfterVisitPlanChange();
+    invalidateVisitPlansCache();
     return NextResponse.json(data);
   } catch (err: any) {
     console.error('[VisitPlans][POST] Error:', err);
@@ -404,7 +340,7 @@ export async function PATCH(request: Request) {
       throw error;
     }
 
-    await purgeAfterVisitPlanChange();
+    invalidateVisitPlansCache();
     return NextResponse.json(data);
   } catch (err: any) {
     console.error('[VisitPlans][PATCH] Error:', err);
@@ -452,7 +388,7 @@ export async function DELETE(request: Request) {
     const { error } = await query;
 
     if (error) throw error;
-    await purgeAfterVisitPlanChange();
+    invalidateVisitPlansCache();
     return NextResponse.json({ success: true });
   } catch (err: any) {
     return NextResponse.json({ error: err.message }, { status: 500 });

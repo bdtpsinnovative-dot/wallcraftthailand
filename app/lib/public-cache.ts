@@ -276,14 +276,73 @@ export async function getCachedMobileProducts(params: MobileProductsQuery) {
 
   let filtered = allProducts;
 
-  // กรองตามคำค้นหา (Keyword)
-  if (params.keyword) {
-    const kw = params.keyword.trim().toLowerCase();
-    filtered = filtered.filter(
-      (p: any) =>
-        (p.name && p.name.toLowerCase().includes(kw)) ||
-        (p.collection && p.collection.toLowerCase().includes(kw))
-    );
+  // กรองตามคำค้นหา (Keyword): ค้นหาทั้งชื่อสินค้า, คอลเลกชัน, และ SKU/สี/ลาย/ฟิล์มใน variants
+  // แบบไม่สนเว้นวรรค-ขีด + รองรับหลายคำ + พิมพ์ผิดเล็กน้อย
+  const rawKw = params.keyword.trim().toLowerCase();
+  const matchScores = new Map<number, number>();
+  if (rawKw) {
+    const compactKw = normalizeSearchText(rawKw);
+    const tokens = rawKw.split(/\s+/).filter(Boolean);
+    const compactTokens = tokens.map(normalizeSearchText).filter(Boolean);
+
+    filtered = filtered.filter((p: any) => {
+      const nameLower = String(p.name || '').toLowerCase();
+      const colLower = String(p.collection || '').toLowerCase();
+      const variants: any[] = Array.isArray(p.variants) ? p.variants : [];
+      const variantTexts = variants.map((v) =>
+        [v.sku, v.color, v.pattern, v.film].filter(Boolean).join(' ').toLowerCase()
+      );
+      const combinedLower = [nameLower, colLower, ...variantTexts].join(' ');
+      const nameCompact = normalizeSearchText(nameLower);
+      const colCompact = normalizeSearchText(colLower);
+      const combinedCompact = normalizeSearchText(combinedLower);
+
+      let score = 0;
+
+      if (nameCompact === compactKw || colCompact === compactKw) {
+        score = 1000;
+      } else if (
+        variants.some((v) => normalizeSearchText(String(v.sku || '')) === compactKw)
+      ) {
+        score = 950;
+      } else if (
+        nameLower.startsWith(rawKw) ||
+        colLower.startsWith(rawKw) ||
+        (compactKw.length >= 2 &&
+          (nameCompact.startsWith(compactKw) || colCompact.startsWith(compactKw)))
+      ) {
+        score = 600;
+      } else if (
+        combinedLower.includes(rawKw) ||
+        (compactKw.length >= 2 && combinedCompact.includes(compactKw))
+      ) {
+        score = 400;
+      } else if (
+        compactTokens.length > 1 &&
+        compactTokens.every(
+          (t) => combinedCompact.includes(t) || combinedLower.includes(t)
+        )
+      ) {
+        score = 260;
+      } else if (compactKw.length >= 3) {
+        const bestSim = Math.max(
+          diceSimilarity(compactKw, nameCompact),
+          diceSimilarity(compactKw, colCompact),
+          ...variants.map((v) =>
+            diceSimilarity(compactKw, normalizeSearchText(String(v.sku || '')))
+          )
+        );
+        if (bestSim >= 0.45) {
+          score = Math.round(bestSim * 180);
+        }
+      }
+
+      if (score > 0) {
+        matchScores.set(p.id, score);
+        return true;
+      }
+      return false;
+    });
   }
 
   // กรองตามหมวดหมู่ (Collection)
@@ -301,8 +360,13 @@ export async function getCachedMobileProducts(params: MobileProductsQuery) {
     );
   }
 
-  // 🌟 เรียงลำดับตามความนิยม (Algorithm: คะแนนพื้นฐาน + ยอดกดดูบ่อย * 50)
+  // 🌟 เรียงลำดับตามความตรงคำค้นหา + ความนิยม (Algorithm: คะแนนพื้นฐาน + ยอดกดดูบ่อย * 50)
   filtered = [...filtered].sort((a: any, b: any) => {
+    if (rawKw) {
+      const matchDiff = (matchScores.get(b.id) || 0) - (matchScores.get(a.id) || 0);
+      if (matchDiff !== 0) return matchDiff;
+    }
+
     const viewsA = views[a.id] || 0;
     const viewsB = views[b.id] || 0;
     const scoreA = getProductBaseScore(a.collection, a.minPrice) + viewsA * 50;
@@ -528,43 +592,152 @@ export async function purgeCloudflareZoneCache(): Promise<{
 // Companies, Projects, New Record & Pool Server Caches (1 Year)
 // ============================================================
 
-export async function getCachedCompanies(params: { q: string; typeId: string }) {
-  const keyParts = [
-    'mobile-api-companies-v1',
-    `q:${params.q.trim().toLowerCase()}`,
-    `t:${params.typeId.trim()}`,
-  ];
+function normalizeSearchText(raw: string): string {
+  return (raw || '')
+    .toLowerCase()
+    .replace(/[\s\-_.,()&/'"`]+/g, '');
+}
 
-  const cachedFn = unstable_cache(
-    async () => {
-      const client = getServiceSupabase();
-      if (!client) throw new Error('Missing Supabase config');
+function diceSimilarity(a: string, b: string): number {
+  if (!a || !b) return 0;
+  if (a === b) return 1;
+  if (a.length < 2 || b.length < 2) return 0;
 
-      let query = client.from('companies').select('id, name, customer_type_id');
-      if (params.q) query = query.ilike('name', `%${params.q}%`);
-      if (
-        params.typeId &&
-        params.typeId !== 'null' &&
-        params.typeId !== 'undefined'
-      ) {
-        query = query.eq('customer_type_id', params.typeId);
-      }
+  const bigramsA = new Map<string, number>();
+  for (let i = 0; i < a.length - 1; i++) {
+    const gram = a.slice(i, i + 2);
+    bigramsA.set(gram, (bigramsA.get(gram) || 0) + 1);
+  }
 
-      const { data, error } = await query
+  let matches = 0;
+  for (let i = 0; i < b.length - 1; i++) {
+    const gram = b.slice(i, i + 2);
+    const count = bigramsA.get(gram) || 0;
+    if (count > 0) {
+      bigramsA.set(gram, count - 1);
+      matches++;
+    }
+  }
+  return (2 * matches) / (a.length + b.length - 2);
+}
+
+const getCachedAllCompaniesDirectory = unstable_cache(
+  async () => {
+    const client = getServiceSupabase();
+    if (!client) throw new Error('Missing Supabase config');
+
+    const PAGE_SIZE = 1000;
+    const allRows: Array<{
+      id: string;
+      name: string;
+      name_th: string | null;
+      customer_type_id: string | null;
+    }> = [];
+
+    for (let from = 0; ; from += PAGE_SIZE) {
+      const { data, error } = await client
+        .from('companies')
+        .select('id, name, name_th, customer_type_id')
         .order('name', { ascending: true })
-        .limit(50);
+        .range(from, from + PAGE_SIZE - 1);
 
       if (error) throw error;
-      return data || [];
-    },
-    keyParts,
-    {
-      revalidate: ONE_YEAR_SECONDS,
-      tags: [CACHE_TAGS.COMPANIES],
+      if (!data || data.length === 0) break;
+      allRows.push(...(data as typeof allRows));
+      if (data.length < PAGE_SIZE) break;
     }
-  );
 
-  return cachedFn();
+    return allRows;
+  },
+  ['mobile-api-companies-directory-v1'],
+  {
+    revalidate: ONE_YEAR_SECONDS,
+    tags: [CACHE_TAGS.COMPANIES],
+  }
+);
+
+export async function getCachedCompanies(params: { q: string; typeId: string }) {
+  const all = await getCachedAllCompaniesDirectory();
+  const typeFilter =
+    params.typeId &&
+    params.typeId !== 'null' &&
+    params.typeId !== 'undefined'
+      ? params.typeId.trim()
+      : '';
+
+  const scoped = typeFilter
+    ? all.filter((c) => c.customer_type_id === typeFilter)
+    : all;
+
+  const rawQ = params.q.trim().toLowerCase();
+  if (!rawQ) {
+    return scoped.slice(0, 60);
+  }
+
+  const compactQ = normalizeSearchText(rawQ);
+  const tokens = rawQ.split(/\s+/).filter(Boolean);
+  const compactTokens = tokens.map(normalizeSearchText).filter(Boolean);
+
+  const scored: Array<{ row: (typeof scoped)[number]; score: number }> = [];
+
+  for (const row of scoped) {
+    const enLower = (row.name || '').toLowerCase();
+    const thLower = (row.name_th || '').toLowerCase();
+    const enCompact = normalizeSearchText(enLower);
+    const thCompact = normalizeSearchText(thLower);
+    const combinedLower = `${enLower} ${thLower}`.trim();
+    const combinedCompact = `${enCompact}${thCompact}`;
+
+    let score = 0;
+
+    if (enCompact === compactQ || thCompact === compactQ) {
+      score = 1000;
+    } else if (
+      enLower.startsWith(rawQ) ||
+      thLower.startsWith(rawQ) ||
+      (compactQ.length >= 2 &&
+        (enCompact.startsWith(compactQ) || thCompact.startsWith(compactQ)))
+    ) {
+      score = 600;
+    } else if (
+      enLower.includes(rawQ) ||
+      thLower.includes(rawQ) ||
+      (compactQ.length >= 2 &&
+        (enCompact.includes(compactQ) || thCompact.includes(compactQ)))
+    ) {
+      score = 400;
+    } else if (
+      compactTokens.length > 1 &&
+      compactTokens.every((t) => combinedCompact.includes(t) || combinedLower.includes(t))
+    ) {
+      score = 260;
+    } else if (compactQ.length >= 3) {
+      const simEn = diceSimilarity(compactQ, enCompact.slice(0, compactQ.length + 8));
+      const simTh = thCompact
+        ? diceSimilarity(compactQ, thCompact.slice(0, compactQ.length + 8))
+        : 0;
+      const fullSim = Math.max(
+        simEn,
+        simTh,
+        diceSimilarity(compactQ, enCompact),
+        thCompact ? diceSimilarity(compactQ, thCompact) : 0
+      );
+      if (fullSim >= 0.45) {
+        score = Math.round(fullSim * 180);
+      }
+    }
+
+    if (score > 0) {
+      scored.push({ row, score });
+    }
+  }
+
+  scored.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    return (a.row.name || '').localeCompare(b.row.name || '');
+  });
+
+  return scored.slice(0, 60).map((item) => item.row);
 }
 
 export const getCachedProjects = unstable_cache(

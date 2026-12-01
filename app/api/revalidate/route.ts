@@ -96,6 +96,28 @@ export async function POST(request: Request) {
     }
   };
 
+  if (body.visitPlansOnly === true) {
+    expireTag(CACHE_TAGS.VISIT_PLANS);
+    return NextResponse.json(
+      {
+        success: true,
+        revalidated: true,
+        revalidatedAt: new Date().toISOString(),
+        reason: typeof body.reason === 'string' ? body.reason : 'visit-plans-update',
+        purgedTags: Array.from(purgedTags),
+        purgedPaths: [],
+        cloudflare: { skipped: true },
+      },
+      {
+        status: 200,
+        headers: {
+          'Cache-Control': 'no-store',
+          'Cloudflare-CDN-Cache-Control': 'no-store',
+        },
+      }
+    );
+  }
+
   // 1. Purge all core product/catalog/master/app-update/companies/projects/pool tags immediately on Vercel
   expireTag(CACHE_TAGS.PRODUCTS);
   expireTag(CACHE_TAGS.COLLECTIONS);
@@ -106,6 +128,7 @@ export async function POST(request: Request) {
   expireTag(CACHE_TAGS.COMPANIES);
   expireTag(CACHE_TAGS.PROJECTS);
   expireTag(CACHE_TAGS.POOL_PROJECTS);
+  expireTag(CACHE_TAGS.VISIT_PLANS);
 
   // 2. Collect product IDs & collections (supports both Admin payload & Supabase Database Webhook payload)
   const productIds = new Set<string>();
