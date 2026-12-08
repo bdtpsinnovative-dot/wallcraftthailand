@@ -1,7 +1,12 @@
 import { createClient } from '@supabase/supabase-js';
 import { NextResponse } from 'next/server';
 import { revalidateTag } from 'next/cache';
-import { CACHE_TAGS, getCachedCompanies } from '@/app/lib/public-cache';
+import {
+  CACHE_TAGS,
+  findDuplicateCompanyByNormalizedName,
+  getCachedCompanies,
+  stripInvisibleChars,
+} from '@/app/lib/public-cache';
 
 const supabaseUrl = process.env.SUPABASE_URL;
 const supabaseServiceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
@@ -14,11 +19,20 @@ export async function POST(request: Request) {
 
     if (!name) return NextResponse.json({ error: 'กรุณาระบุชื่อบริษัท' }, { status: 400 });
 
-    const cleanName = String(name).replace(/\s+/g, ' ').trim();
+    const cleanName = stripInvisibleChars(String(name)).replace(/\s+/g, ' ').trim();
     if (!cleanName) return NextResponse.json({ error: 'กรุณาระบุชื่อบริษัท' }, { status: 400 });
 
     // 🌟 แปลงค่าว่างให้เป็น null เพื่อให้ Database ยอมรับ
     if (customer_type_id === '' || customer_type_id === 'null') customer_type_id = null;
+
+    // 🛡️ Anti-duplicate guard (normalized across corporate suffixes, &, Thai/EN parens, invisible chars)
+    const normalizedMatch = await findDuplicateCompanyByNormalizedName(cleanName);
+    if (normalizedMatch) {
+      return NextResponse.json(
+        { ...normalizedMatch, already_exists: true },
+        { headers: { 'Cache-Control': 'no-store' } }
+      );
+    }
 
     const safeLookup = cleanName.replace(/[,()]/g, ' ').trim();
     const { data: existingCompany } = await supabase
@@ -28,7 +42,12 @@ export async function POST(request: Request) {
       .limit(1)
       .maybeSingle();
 
-    if (existingCompany) return NextResponse.json(existingCompany);
+    if (existingCompany) {
+      return NextResponse.json(
+        { ...existingCompany, already_exists: true },
+        { headers: { 'Cache-Control': 'no-store' } }
+      );
+    }
 
     const { data, error } = await supabase
       .from('companies')

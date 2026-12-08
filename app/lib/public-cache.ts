@@ -592,8 +592,77 @@ export async function purgeCloudflareZoneCache(): Promise<{
 // Companies, Projects, New Record & Pool Server Caches (1 Year)
 // ============================================================
 
+const INVISIBLE_CHARS_REGEX = /[\u200b\u200c\u200d\ufeff\xa0]/g;
+
+export function stripInvisibleChars(raw: string): string {
+  return (raw || '').replace(INVISIBLE_CHARS_REGEX, '');
+}
+
+export function normalizeCompanyDedupKey(raw: string): string {
+  if (!raw) return '';
+  let s = stripInvisibleChars(raw).toLowerCase();
+  const suffixes = [
+    'co., ltd.',
+    'co.,ltd.',
+    'co. ltd.',
+    'co., ltd',
+    'co.ltd.',
+    'co.,ltd',
+    'company limited',
+    'public company limited',
+    'plc.',
+    'plc',
+    'limited',
+    'ltd.',
+    'ltd',
+    'inc.',
+    'จำกัด (มหาชน)',
+    'จำกัด',
+    'บริษัท',
+    'ห้างหุ้นส่วนจำกัด',
+    'ห้างหุ้นส่วนสามัญ',
+    'หจก.',
+    'บจก.',
+    'บมจ.',
+  ];
+  for (const w of suffixes) {
+    s = s.split(w).join(' ');
+  }
+  s = s.replace(/&/g, 'and');
+  return s.replace(/[^a-z0-9\u0e00-\u0e7f]+/g, '');
+}
+
+function splitTrailingParen(raw: string): { base: string; inner: string } {
+  const cleaned = stripInvisibleChars(raw).trim();
+  const match = cleaned.match(/^(.*?)\s*\(([^()]*(?:\([^()]*\)[^()]*)*)\)\s*$/);
+  if (match && match[1].trim() && match[2].trim()) {
+    return { base: match[1].trim(), inner: match[2].trim() };
+  }
+  return { base: cleaned, inner: '' };
+}
+
+export function extractCompanyNameVariants(
+  name: string,
+  nameTh?: string | null
+): string[] {
+  const keys = new Set<string>();
+  const addKey = (val?: string | null) => {
+    if (!val) return;
+    const k = normalizeCompanyDedupKey(val);
+    if (k.length >= 2) keys.add(k);
+  };
+
+  addKey(name);
+  const { base, inner } = splitTrailingParen(name);
+  addKey(base);
+  addKey(inner);
+  addKey(nameTh);
+
+  return Array.from(keys);
+}
+
 function normalizeSearchText(raw: string): string {
-  return (raw || '')
+  return stripInvisibleChars(raw || '')
     .toLowerCase()
     .replace(/[\s\-_.,()&/'"`]+/g, '');
 }
@@ -656,6 +725,21 @@ const getCachedAllCompaniesDirectory = unstable_cache(
   }
 );
 
+export async function findDuplicateCompanyByNormalizedName(name: string) {
+  const inputKeys = extractCompanyNameVariants(name);
+  if (inputKeys.length === 0) return null;
+  const inputSet = new Set(inputKeys);
+
+  const all = await getCachedAllCompaniesDirectory();
+  for (const row of all) {
+    const rowVariants = extractCompanyNameVariants(row.name, row.name_th);
+    if (rowVariants.some((k) => inputSet.has(k))) {
+      return row;
+    }
+  }
+  return null;
+}
+
 export async function getCachedCompanies(params: { q: string; typeId: string }) {
   const all = await getCachedAllCompaniesDirectory();
   const typeFilter =
@@ -669,7 +753,7 @@ export async function getCachedCompanies(params: { q: string; typeId: string }) 
     ? all.filter((c) => c.customer_type_id === typeFilter)
     : all;
 
-  const rawQ = params.q.trim().toLowerCase();
+  const rawQ = stripInvisibleChars(params.q).trim().toLowerCase();
   if (!rawQ) {
     return scoped.slice(0, 60);
   }
@@ -681,22 +765,31 @@ export async function getCachedCompanies(params: { q: string; typeId: string }) 
   const scored: Array<{ row: (typeof scoped)[number]; score: number }> = [];
 
   for (const row of scoped) {
-    const enLower = (row.name || '').toLowerCase();
-    const thLower = (row.name_th || '').toLowerCase();
+    const enLower = stripInvisibleChars(row.name || '').toLowerCase();
+    const enBaseLower = splitTrailingParen(row.name || '').base.toLowerCase();
+    const thLower = stripInvisibleChars(row.name_th || '').toLowerCase();
     const enCompact = normalizeSearchText(enLower);
+    const enBaseCompact = normalizeSearchText(enBaseLower);
     const thCompact = normalizeSearchText(thLower);
     const combinedLower = `${enLower} ${thLower}`.trim();
     const combinedCompact = `${enCompact}${thCompact}`;
 
     let score = 0;
 
-    if (enCompact === compactQ || thCompact === compactQ) {
+    if (
+      enCompact === compactQ ||
+      enBaseCompact === compactQ ||
+      thCompact === compactQ
+    ) {
       score = 1000;
     } else if (
       enLower.startsWith(rawQ) ||
+      enBaseLower.startsWith(rawQ) ||
       thLower.startsWith(rawQ) ||
       (compactQ.length >= 2 &&
-        (enCompact.startsWith(compactQ) || thCompact.startsWith(compactQ)))
+        (enCompact.startsWith(compactQ) ||
+          enBaseCompact.startsWith(compactQ) ||
+          thCompact.startsWith(compactQ)))
     ) {
       score = 600;
     } else if (
@@ -720,6 +813,7 @@ export async function getCachedCompanies(params: { q: string; typeId: string }) 
         simEn,
         simTh,
         diceSimilarity(compactQ, enCompact),
+        diceSimilarity(compactQ, enBaseCompact),
         thCompact ? diceSimilarity(compactQ, thCompact) : 0
       );
       if (fullSim >= 0.45) {
@@ -849,6 +943,209 @@ export interface PoolProjectsCacheParams {
   isImportant: boolean;
 }
 
+function chunkArray<T>(items: T[], size: number): T[][] {
+  const chunks: T[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    chunks.push(items.slice(i, i + size));
+  }
+  return chunks;
+}
+
+function parseThaiDateDayRange(kw: string): { startIso: string; endIso: string } | null {
+  const m = kw.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+  if (!m) return null;
+  const day = Number(m[1]);
+  const month = Number(m[2]);
+  let year = Number(m[3]);
+  if (year > 2400) year -= 543;
+  if (month < 1 || month > 12 || day < 1 || day > 31 || year < 1970 || year > 2100) {
+    return null;
+  }
+  const mm = String(month).padStart(2, '0');
+  const dd = String(day).padStart(2, '0');
+  return {
+    startIso: `${year}-${mm}-${dd}T00:00:00.000+07:00`,
+    endIso: `${year}-${mm}-${dd}T23:59:59.999+07:00`,
+  };
+}
+
+async function resolvePoolOrderItemIdsByKeyword(
+  client: NonNullable<ReturnType<typeof getServiceSupabase>>,
+  rawKeyword: string
+): Promise<string[]> {
+  const kw = stripInvisibleChars(rawKeyword).trim();
+  if (!kw) return [];
+
+  const safeKw = kw.replace(/[,()]/g, ' ').trim();
+  const kwLower = kw.toLowerCase();
+  const compactKw = normalizeSearchText(kwLower);
+  const thaiDateRange = parseThaiDateDayRange(kw);
+
+  // 1. Parallel lookups across companies directory (in-memory), profiles, categories, projects, and item notes
+  const [allCompanies, profilesRes, categoriesRes, projectsRes, itemNotesRes, orderDirectRes] =
+    await Promise.all([
+      getCachedAllCompaniesDirectory(),
+      safeKw
+        ? client.from('profiles').select('id').ilike('full_name', `%${safeKw}%`).limit(100)
+        : Promise.resolve({ data: [] as Array<{ id: string }> }),
+      safeKw
+        ? client.from('product_categories').select('id').ilike('name', `%${safeKw}%`).limit(50)
+        : Promise.resolve({ data: [] as Array<{ id: string }> }),
+      safeKw
+        ? client
+            .from('order_item_projects')
+            .select('order_item_id')
+            .eq('is_deleted', false)
+            .or(
+              `project_name.ilike.%${safeKw}%,account_developer.ilike.%${safeKw}%,account_architecture.ilike.%${safeKw}%,account_interior.ilike.%${safeKw}%,account_contractor.ilike.%${safeKw}%,contact_developer.ilike.%${safeKw}%,contact_architecture.ilike.%${safeKw}%,contact_interior.ilike.%${safeKw}%,contact_contractor.ilike.%${safeKw}%,project_note.ilike.%${safeKw}%`
+            )
+            .limit(1000)
+        : Promise.resolve({ data: [] as Array<{ order_item_id: string }> }),
+      safeKw
+        ? client.from('order_items').select('id').ilike('note', `%${safeKw}%`).limit(1000)
+        : Promise.resolve({ data: [] as Array<{ id: string }> }),
+      safeKw
+        ? client
+            .from('orders')
+            .select('id')
+            .or(`customer_name.ilike.%${safeKw}%,phone.ilike.%${safeKw}%`)
+            .limit(1000)
+        : Promise.resolve({ data: [] as Array<{ id: string }> }),
+    ]);
+
+  const matchingCompanyIds: string[] = [];
+  for (const row of allCompanies) {
+    const enLower = stripInvisibleChars(row.name || '').toLowerCase();
+    const thLower = stripInvisibleChars(row.name_th || '').toLowerCase();
+    const enCompact = normalizeSearchText(enLower);
+    const thCompact = normalizeSearchText(thLower);
+    if (
+      enLower.includes(kwLower) ||
+      thLower.includes(kwLower) ||
+      (compactKw.length >= 2 &&
+        (enCompact.includes(compactKw) || thCompact.includes(compactKw)))
+    ) {
+      matchingCompanyIds.push(row.id);
+      if (matchingCompanyIds.length >= 500) break;
+    }
+  }
+
+  const matchingUserIds = (profilesRes.data || []).map((p: { id: string }) => p.id);
+  const matchingCategoryIds = (categoriesRes.data || []).map((c: { id: string }) => c.id);
+
+  // 2. Collect matching order IDs (company_id chunks, user_id, direct customer_name/phone, and optional Thai date)
+  const matchingOrderIds = new Set<string>(
+    (orderDirectRes.data || []).map((o: { id: string }) => o.id)
+  );
+
+  const orderSubQueries: Array<PromiseLike<unknown>> = [];
+  for (const compChunk of chunkArray(matchingCompanyIds, 150)) {
+    orderSubQueries.push(
+      client
+        .from('orders')
+        .select('id')
+        .in('company_id', compChunk)
+        .limit(1000)
+        .then(({ data }) => {
+          for (const r of data || []) matchingOrderIds.add((r as { id: string }).id);
+        })
+    );
+  }
+  if (matchingUserIds.length > 0) {
+    for (const userChunk of chunkArray(matchingUserIds, 100)) {
+      orderSubQueries.push(
+        client
+          .from('orders')
+          .select('id')
+          .in('user_id', userChunk)
+          .limit(1000)
+          .then(({ data }) => {
+            for (const r of data || []) matchingOrderIds.add((r as { id: string }).id);
+          })
+      );
+    }
+  }
+  if (thaiDateRange) {
+    orderSubQueries.push(
+      client
+        .from('orders')
+        .select('id')
+        .gte('created_at', thaiDateRange.startIso)
+        .lte('created_at', thaiDateRange.endIso)
+        .limit(1000)
+        .then(({ data }) => {
+          for (const r of data || []) matchingOrderIds.add((r as { id: string }).id);
+        })
+    );
+  }
+  if (orderSubQueries.length > 0) {
+    await Promise.all(orderSubQueries);
+  }
+
+  // 3. Collect all candidate order_item_ids
+  const matchedItemIds = new Set<string>();
+  for (const r of projectsRes.data || []) {
+    if ((r as { order_item_id?: string }).order_item_id) {
+      matchedItemIds.add((r as { order_item_id: string }).order_item_id);
+    }
+  }
+  for (const r of itemNotesRes.data || []) {
+    if ((r as { id?: string }).id) matchedItemIds.add((r as { id: string }).id);
+  }
+
+  const itemSubQueries: Array<PromiseLike<unknown>> = [];
+  for (const ordChunk of chunkArray(Array.from(matchingOrderIds), 150)) {
+    itemSubQueries.push(
+      client
+        .from('order_items')
+        .select('id')
+        .in('order_id', ordChunk)
+        .limit(1000)
+        .then(({ data }) => {
+          for (const r of data || []) matchedItemIds.add((r as { id: string }).id);
+        })
+    );
+  }
+  if (matchingCategoryIds.length > 0) {
+    itemSubQueries.push(
+      client
+        .from('order_items')
+        .select('id')
+        .in('product_category_id', matchingCategoryIds)
+        .limit(1000)
+        .then(({ data }) => {
+          for (const r of data || []) matchedItemIds.add((r as { id: string }).id);
+        })
+    );
+  }
+  if (itemSubQueries.length > 0) {
+    await Promise.all(itemSubQueries);
+  }
+
+  const allMatched = Array.from(matchedItemIds);
+  if (allMatched.length <= 180) {
+    return allMatched;
+  }
+
+  // Keep newest matching item IDs so PostgREST .in() URL stays safely under length limits
+  const datedRows: Array<{ id: string; created_at: string }> = [];
+  await Promise.all(
+    chunkArray(allMatched.slice(0, 1500), 150).map((chunk) =>
+      client
+        .from('order_items')
+        .select('id, created_at')
+        .in('id', chunk)
+        .then(({ data }) => {
+          for (const r of data || []) {
+            datedRows.push(r as { id: string; created_at: string });
+          }
+        })
+    )
+  );
+  datedRows.sort((a, b) => (b.created_at || '').localeCompare(a.created_at || ''));
+  return datedRows.slice(0, 180).map((r) => r.id);
+}
+
 export async function getCachedPoolProjects(params: PoolProjectsCacheParams) {
   // Include scope owner ONLY when needed so 'all' shares one cache entry across authorized users,
   // 'team' shares within the same team, and 'mine' is isolated per user.
@@ -865,7 +1162,7 @@ export async function getCachedPoolProjects(params: PoolProjectsCacheParams) {
     : '';
 
   const keyParts = [
-    'mobile-api-pool-projects-v1',
+    'mobile-api-pool-projects-v2',
     `sc:${params.scope}:${scopeOwnerKey}`,
     `p:${params.page}`,
     `l:${params.limit}`,
@@ -948,11 +1245,19 @@ export async function getCachedPoolProjects(params: PoolProjectsCacheParams) {
       }
 
       if (params.searchKeyword.trim() !== '') {
-        const kw = params.searchKeyword.trim();
-        query = query.or(
-          `project_name.ilike.%${kw}%,account_developer.ilike.%${kw}%,account_architecture.ilike.%${kw}%,account_interior.ilike.%${kw}%,account_contractor.ilike.%${kw}%`,
-          { foreignTable: 'order_item_projects' }
+        const matchedItemIds = await resolvePoolOrderItemIdsByKeyword(
+          client,
+          params.searchKeyword
         );
+        if (matchedItemIds.length === 0) {
+          return {
+            data: [],
+            total: 0,
+            page: params.page,
+            limit: params.limit,
+          };
+        }
+        query = query.in('id', matchedItemIds);
       }
 
       if (params.categories) {
