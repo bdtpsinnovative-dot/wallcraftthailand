@@ -470,6 +470,55 @@ export const getCachedCustomerTypes = unstable_cache(
   }
 );
 
+export type AppMenuKey =
+  | 'lead_checkin'
+  | 'price_check'
+  | 'stock_management'
+  | 'pi_records'
+  | 'pool_project'
+  | 'tracking'
+  | 'ai_expert'
+  | 'ai_search'
+  | 'price_check_ai_search';
+
+export type AppMenuVisibility = Record<AppMenuKey, boolean>;
+
+export const DEFAULT_APP_MENU_VISIBILITY: AppMenuVisibility = {
+  lead_checkin: true,
+  price_check: true,
+  stock_management: true,
+  pi_records: true,
+  pool_project: true,
+  tracking: false,
+  ai_expert: true,
+  ai_search: false,
+  price_check_ai_search: true,
+};
+
+export function parseAppMenuVisibility(raw: unknown): AppMenuVisibility {
+  const result: AppMenuVisibility = { ...DEFAULT_APP_MENU_VISIBILITY };
+  let parsed: unknown = raw;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return result;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      return result;
+    }
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return result;
+  }
+  const obj = parsed as Record<string, unknown>;
+  for (const key of Object.keys(DEFAULT_APP_MENU_VISIBILITY) as AppMenuKey[]) {
+    if (typeof obj[key] === 'boolean') {
+      result[key] = obj[key] as boolean;
+    }
+  }
+  return result;
+}
+
 export const DEFAULT_APP_UPDATE_DATA = {
   // เอาไว้สำหรับแอปเวอร์ชันเก่าที่ยังไม่ได้อัปเดตโค้ดใหม่ จะได้ไม่พัง
   latest_version: '2.0.0',
@@ -482,6 +531,7 @@ export const DEFAULT_APP_UPDATE_DATA = {
   release_date: '2026-11-12',
   change_log:
     'เพิ่มระบบบันทึกประวัติการโทรทุกเบอร์อัตโนมัติ, ขอสิทธิ์ Caller ID ตั้งแต่เปิดแอป, ย้ายสมุดเบอร์ไว้ในตั้งค่าบัญชี และปรับ UI โทนเข้มเรียบหรู',
+  menu_visibility: DEFAULT_APP_MENU_VISIBILITY,
 };
 
 export const getCachedAppUpdateSettings = unstable_cache(
@@ -492,35 +542,38 @@ export const getCachedAppUpdateSettings = unstable_cache(
     const { data, error } = await client
       .from('app_release_settings')
       .select(
-        'latest_version_android, download_url_android, force_update_android, latest_version_ios, download_url_ios, force_update_ios, release_date, change_log'
+        'id, latest_version_android, download_url_android, force_update_android, latest_version_ios, download_url_ios, force_update_ios, release_date, change_log'
       )
-      .eq('id', 'wallcraft_mobile')
-      .maybeSingle();
+      .in('id', ['wallcraft_mobile', 'wallcraft_mobile_menu']);
 
-    if (error || !data) {
+    if (error || !data || data.length === 0) {
       if (error && error.code !== '42P01' && error.code !== 'PGRST205') {
         console.warn('[check-update] Fallback to defaults:', error.message);
       }
       return DEFAULT_APP_UPDATE_DATA;
     }
 
+    const releaseRow = data.find((row: { id?: string }) => row.id === 'wallcraft_mobile');
+    const menuRow = data.find((row: { id?: string }) => row.id === 'wallcraft_mobile_menu');
+
     return {
       latest_version: DEFAULT_APP_UPDATE_DATA.latest_version,
       latest_version_android:
-        data.latest_version_android || DEFAULT_APP_UPDATE_DATA.latest_version_android,
+        releaseRow?.latest_version_android || DEFAULT_APP_UPDATE_DATA.latest_version_android,
       latest_version_ios:
-        data.latest_version_ios || DEFAULT_APP_UPDATE_DATA.latest_version_ios,
+        releaseRow?.latest_version_ios || DEFAULT_APP_UPDATE_DATA.latest_version_ios,
       download_url_android:
-        data.download_url_android || DEFAULT_APP_UPDATE_DATA.download_url_android,
+        releaseRow?.download_url_android || DEFAULT_APP_UPDATE_DATA.download_url_android,
       download_url_ios:
-        data.download_url_ios || DEFAULT_APP_UPDATE_DATA.download_url_ios,
-      force_update_android: Boolean(data.force_update_android),
-      force_update_ios: Boolean(data.force_update_ios),
-      release_date: data.release_date || DEFAULT_APP_UPDATE_DATA.release_date,
-      change_log: data.change_log ?? DEFAULT_APP_UPDATE_DATA.change_log,
+        releaseRow?.download_url_ios || DEFAULT_APP_UPDATE_DATA.download_url_ios,
+      force_update_android: Boolean(releaseRow?.force_update_android),
+      force_update_ios: Boolean(releaseRow?.force_update_ios),
+      release_date: releaseRow?.release_date || DEFAULT_APP_UPDATE_DATA.release_date,
+      change_log: releaseRow?.change_log ?? DEFAULT_APP_UPDATE_DATA.change_log,
+      menu_visibility: parseAppMenuVisibility(menuRow?.change_log),
     };
   },
-  ['mobile-api-check-update-v1'],
+  ['mobile-api-check-update-v2'],
   {
     revalidate: ONE_YEAR_SECONDS,
     tags: [CACHE_TAGS.CHECK_UPDATE],
