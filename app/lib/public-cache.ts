@@ -694,6 +694,22 @@ function splitTrailingParen(raw: string): { base: string; inner: string } {
   return { base: cleaned, inner: '' };
 }
 
+const THAI_CHAR_RE = /[\u0E00-\u0E7F]/;
+
+/**
+ * Splits "English Name (ชื่อไทย)" into separate `name` / `name_th` values so the
+ * Thai name is never stored inside `name`. Leaves the input untouched when it
+ * isn't that pattern (e.g. "ABC (Thailand)" or a Thai-only name).
+ */
+export function splitCompanyNameEnTh(raw: string): { name: string; name_th: string | null } {
+  const cleaned = stripInvisibleChars(raw).replace(/\s+/g, ' ').trim();
+  const { base, inner } = splitTrailingParen(cleaned);
+  if (inner && THAI_CHAR_RE.test(inner) && !THAI_CHAR_RE.test(base)) {
+    return { name: base, name_th: inner };
+  }
+  return { name: cleaned, name_th: null };
+}
+
 export function extractCompanyNameVariants(
   name: string,
   nameTh?: string | null

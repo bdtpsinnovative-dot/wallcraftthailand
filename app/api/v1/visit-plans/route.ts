@@ -236,8 +236,14 @@ export async function POST(request: Request) {
         if (fcmTokens.length > 0) {
           let companyName = 'ไม่ระบุบริษัท';
           if (company_id) {
-            const { data: comp } = await supabase.from('companies').select('name').eq('id', company_id).single();
-            if (comp) companyName = comp.name;
+            const { data: comp } = await supabase.from('companies').select('name, name_th').eq('id', company_id).single();
+            if (comp) {
+              const nameTh = typeof (comp as any).name_th === 'string' ? (comp as any).name_th.trim() : '';
+              companyName = comp.name && nameTh && !comp.name.toLowerCase().includes(nameTh.toLowerCase())
+                ? `${comp.name} (${nameTh})`
+                : comp.name;
+            }
+
           }
 
           let projectName = project_concept;

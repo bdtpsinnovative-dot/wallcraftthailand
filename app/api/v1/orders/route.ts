@@ -4,7 +4,7 @@ import { NextResponse } from 'next/server';
 import { revalidateTag } from 'next/cache';
 import * as admin from 'firebase-admin';
 import { S3Client, PutObjectCommand } from '@aws-sdk/client-s3';
-import { CACHE_TAGS, getCachedNewRecordBootstrap } from '@/app/lib/public-cache';
+import { CACHE_TAGS, findDuplicateCompanyByNormalizedName, getCachedNewRecordBootstrap, splitCompanyNameEnTh } from '@/app/lib/public-cache';
 
 // ==================================================
 // ☁️ Cloudflare R2 Client Initialization
@@ -83,20 +83,18 @@ export async function POST(request: Request) {
 
     // 🛡️ หากไม่ได้ส่ง company_id มา ให้ลองค้นหาจากชื่อในฐานข้อมูล
     if (!effectiveCompanyId && typeof company_name === 'string' && company_name.trim()) {
-      const { data: matchedComp } = await supabase
-        .from('companies')
-        .select('id, name, customer_type_id')
-        .ilike('name', company_name.trim())
-        .limit(1)
-        .maybeSingle();
+      // จับคู่ได้ทั้งรูปแบบ "English (ไทย)" / ชื่ออังกฤษ / ชื่อไทย (name + name_th)
+      const matchedComp = await findDuplicateCompanyByNormalizedName(company_name.trim());
 
       if (matchedComp) {
         effectiveCompanyId = matchedComp.id;
       } else {
+        const split = splitCompanyNameEnTh(company_name);
         const { data: createdComp } = await supabase
           .from('companies')
           .insert({
-            name: company_name.trim(),
+            name: split.name,
+            name_th: split.name_th,
             customer_type_id: customer_type_id || null,
           })
           .select('id, name, customer_type_id')
@@ -146,12 +144,13 @@ export async function POST(request: Request) {
 
     const [profileRes, companyRes, typeRes] = await Promise.all([
       currentUserId ? supabase.from('profiles').select('team_id, full_name').eq('id', currentUserId).maybeSingle() : Promise.resolve({ data: null }),
-      effectiveCompanyId ? supabase.from('companies').select('id, name, customer_type_id, customer_types(name)').eq('id', effectiveCompanyId).maybeSingle() : Promise.resolve({ data: null }),
+      effectiveCompanyId ? supabase.from('companies').select('id, name, name_th, customer_type_id, customer_types(name)').eq('id', effectiveCompanyId).maybeSingle() : Promise.resolve({ data: null }),
       customer_type_id ? supabase.from('customer_types').select('name').eq('id', customer_type_id).maybeSingle() : Promise.resolve({ data: null }),
     ]);
 
     team_id = profileRes.data?.team_id;
     companyName = companyRes.data?.name || (typeof company_name === 'string' && company_name.trim() ? company_name.trim() : null);
+    const companyNameTh = typeof (companyRes.data as any)?.name_th === 'string' ? (companyRes.data as any).name_th.trim() : '';
 
     // 🌟 หากเซลส์ไม่ได้เลือกประเภทลูกค้า (หรือบริษัทไม่มีประเภทลูกค้า) ให้ Fallback ใช้ประเภทลูกค้าจากตาราง companies
     const effectiveCustomerTypeId = customer_type_id || companyRes.data?.customer_type_id || null;
@@ -399,6 +398,17 @@ export async function POST(request: Request) {
           const customerDisplay = companyName || customer_name || 'ลูกค้าทั่วไป';
 
           const notifTitle = `Visit : ${customerDisplay}`;
+          const companyThLine = companyNameTh && !customerDisplay.toLowerCase().includes(companyNameTh.toLowerCase())
+            ? `บริษัท : ${companyNameTh}`
+            : null;
+          const formatBody = (projectName?: string) => {
+            const lines: string[] = [];
+            if (companyThLine) lines.push(companyThLine);
+            if (projectName) lines.push(`ได้รับโครงการ : ${projectName}`);
+            lines.push(`เซลส์ : ${creatorName}`);
+            return lines.join('\n');
+          };
+
           const projectNames = (Array.isArray(items) ? items : [])
             .flatMap((item: any) => Array.isArray(item.project_usage) ? item.project_usage : [])
             .map((usage: any) => (usage.project_name && usage.project_name !== '-') ? usage.project_name : (usage.project_id ? projectMap.get(usage.project_id) : null))
@@ -406,8 +416,8 @@ export async function POST(request: Request) {
 
           // หนึ่งโครงการลูก = หนึ่งแจ้งเตือน และใช้ชื่อของโครงการลูกตัวนั้นโดยตรง
           const notificationBodies = projectNames.length > 0
-            ? projectNames.map(projectName => `ได้รับโครงการ : ${projectName}\nเซลส์ : ${creatorName}`)
-            : [`เซลส์ : ${creatorName}`];
+            ? projectNames.map(projectName => formatBody(projectName))
+            : [formatBody()];
 
           const notificationPayloads = recipients.flatMap(member =>
             notificationBodies.map(notifBody => ({

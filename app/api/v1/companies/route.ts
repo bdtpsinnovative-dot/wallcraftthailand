@@ -5,6 +5,7 @@ import {
   CACHE_TAGS,
   findDuplicateCompanyByNormalizedName,
   getCachedCompanies,
+  splitCompanyNameEnTh,
   stripInvisibleChars,
 } from '@/app/lib/public-cache';
 
@@ -49,9 +50,11 @@ export async function POST(request: Request) {
       );
     }
 
+    // เก็บชื่ออังกฤษ/ไทยแยกคอลัมน์ ไม่ต่อ "(ชื่อไทย)" ไว้ใน name
+    const split = splitCompanyNameEnTh(cleanName);
     const { data, error } = await supabase
       .from('companies')
-      .insert({ name: cleanName, customer_type_id: customer_type_id })
+      .insert({ name: split.name, name_th: split.name_th, customer_type_id: customer_type_id })
       .select('id, name, name_th, customer_type_id')
       .single();
 
