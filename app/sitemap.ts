@@ -10,14 +10,18 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
   // 1. หน้าหลักและหน้าใหม่ที่เพิ่งสร้าง (Static Routes)
   const staticPaths = [
     '',
-    '/login',
-    '/register',
     '/introduction',
-    '/search',
-    '/art-gallery/visual-showcase', // ✅ เพิ่มหน้าใหม่
-    '/art-gallery/project-showcase', // ✅ เพิ่มหน้าใหม่
-    '/match-inspiration',           // ✅ เพิ่มหน้าใหม่
-    '/studio-qa',                    // ✅ เพิ่มหน้าใหม่
+    '/series',
+    '/series/craft-stone',
+    '/series/luxe',
+    '/series/essential',
+    '/art-gallery/visual-showcase',
+    '/art-gallery/project-showcase',
+    '/match-inspiration',
+    '/support/studio-qa',
+    '/contact',
+    '/contact/showrooms',
+    '/contact/location',
   ];
 
   const routes = staticPaths.map((route) => ({

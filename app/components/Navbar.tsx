@@ -154,12 +154,12 @@ export default function Navbar() {
       <nav className={`fixed top-0 w-full z-[100] px-8 hidden md:block transition-all duration-400 bg-black/95 backdrop-blur-md border-b border-white/5 ${scrolled ? 'py-3' : 'py-6'}`}>
         <div className="max-w-[1800px] mx-auto flex justify-between items-center w-full gap-4">
           
-          <div className="flex-1 flex items-center justify-start">
-            <Link href="/" prefetch={false}>
+          <div className="flex-1 min-w-[130px] shrink-0 flex items-center justify-start">
+            <Link href="/" prefetch={false} className="shrink-0 block">
               <Image 
                 src="https://raw.githubusercontent.com/WaiHmueThit23/wallcraft_assets/main/Logo_Images/wallcraft%20logo%20grey%20color.webp" 
                 alt="Wallcraft Logo" 
-                className="h-5 lg:h-6 w-auto opacity-90" 
+                className="h-5 lg:h-6 w-auto max-w-none object-contain opacity-90"
                 width={150} 
                 height={24} 
                 priority
@@ -167,7 +167,7 @@ export default function Navbar() {
             </Link>
           </div>
 
-          <div className="flex items-center justify-center space-x-6 lg:space-x-10 flex-shrink-0">
+          <div className="flex items-center justify-center space-x-4 lg:space-x-7 xl:space-x-10 flex-shrink-0">
             <Link href="/introduction" prefetch={false} className="text-[10px] uppercase tracking-[0.4em] text-[#c2bfb6] hover:text-[#B08038] transition-colors whitespace-nowrap">Band Introduction</Link>
             
             {/* --- Series Dropdown --- */}

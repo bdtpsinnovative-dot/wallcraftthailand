@@ -79,7 +79,7 @@ export const metadata: Metadata = {
   openGraph: {
     title: "Wallcraft Thailand | ผนังตกแต่งบ้าน สินค้าผนัง ระแนงไม้พรีเมียม",
     description: "Wallcraft (วอลล์คราฟท์) ศูนย์รวมสินค้าผนัง ผนังตกแต่งบ้าน และระแนงไม้คุณภาพสูง ดีไซน์ทันสมัย เปลี่ยนบ้านและห้องของคุณให้สวยหรูตรงใจ",
-    url: 'https://wallcraftthailand.com',
+    url: 'https://www.wallcraftthailand.com',
     siteName: 'Wallcraft Thailand',
     images: [
       {
@@ -113,6 +113,8 @@ export default function RootLayout({
                 "name": "Wallcraft Thailand",
                 "alternateName": [
                   "Wallcraft",
+                  "wallcraftthailand",
+                  "WallCraft",
                   "วอลล์คราฟท์",
                   "วอลล์คราฟต์",
                   "วอลล์คราฟท์ ไทยแลนด์",
@@ -139,7 +141,7 @@ export default function RootLayout({
                 "@context": "https://schema.org",
                 "@type": "WebSite",
                 "name": "Wallcraft Thailand",
-                "alternateName": "Wallcraft",
+                "alternateName": ["Wallcraft", "wallcraftthailand", "วอลล์คราฟท์"],
                 "url": "https://www.wallcraftthailand.com",
                 "description": "ศูนย์รวมสินค้าผนัง ผนังตกแต่งบ้าน และระแนงไม้พรีเมียม",
                 "inLanguage": ["th", "en"],
