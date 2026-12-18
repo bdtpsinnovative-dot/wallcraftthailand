@@ -30,11 +30,6 @@ export const metadata: Metadata = {
   // ✅ 1. เพิ่มบรรทัดนี้ เพื่อตั้งค่า Domain หลักของเว็บ (ใส่โดเมนจริงของนายลงไป)
   metadataBase: new URL('https://www.wallcraftthailand.com'), 
   
-  // ✅ 2. เพิ่ม alternates และ canonical เพื่อบอก Google ว่านี่คือหน้าหลัก (Master Copy)
-  alternates: {
-    canonical: '/', 
-  },
-  
   title: {
     default: "Wallcraft Thailand | ผนังตกแต่งบ้าน สินค้าผนัง ระแนงไม้พรีเมียม", 
     template: "%s | Wallcraft ผนังตกแต่งบ้าน", 
