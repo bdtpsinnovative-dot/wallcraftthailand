@@ -1,0 +1,46 @@
+name: Purge Cache After Production Deploy
+
+on:
+  # Triggered automatically right after Vercel finishes a Production deployment
+  deployment_status:
+  # Allows manual one-click purge from the GitHub Actions tab
+  workflow_dispatch:
+
+jobs:
+  purge-cache:
+    name: Purge Vercel & Cloudflare Cache
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.deployment_status.state == 'success' &&
+       github.event.deployment_status.environment == 'Production')
+
+    steps:
+      - name: Call /api/revalidate
+        env:
+          REVALIDATE_SECRET: ${{ secrets.REVALIDATE_SECRET }}
+        run: |
+          if [ -z "$REVALIDATE_SECRET" ]; then
+            echo "::error::REVALIDATE_SECRET is not set in GitHub Repository Secrets."
+            exit 1
+          fi
+
+          # Brief delay so Vercel edge routing propagates the new deployment
+          sleep 5
+
+          RESPONSE=$(curl -sS -w "\n%{http_code}" -X POST \
+            "https://www.wallcraftthailand.com/api/revalidate" \
+            -H "Content-Type: application/json" \
+            -H "x-revalidate-secret: ${REVALIDATE_SECRET}" \
+            -d '{"reason":"github-actions-post-deploy"}')
+
+          HTTP_CODE=$(echo "$RESPONSE" | tail -n1)
+          BODY=$(echo "$RESPONSE" | sed '$d')
+
+          echo "HTTP Status: $HTTP_CODE"
+          echo "Response: $BODY"
+
+          if [ "$HTTP_CODE" -ne 200 ]; then
+            echo "::error::Cache purge failed with HTTP $HTTP_CODE"
+            exit 1
+          fi
